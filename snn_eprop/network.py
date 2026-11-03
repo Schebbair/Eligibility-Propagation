@@ -35,7 +35,7 @@ import torch.nn as nn
 from .layers import RecurrentSNNLayer
 from .surrogate import SURROGATES, piecewise_linear
 
-_CHECKPOINT_FORMAT = 1
+_CHECKPOINT_FORMAT = 2
 
 
 class EpropSNN(nn.Module):
@@ -60,6 +60,13 @@ class EpropSNN(nn.Module):
         feedback_scale:   Std of the random feedback matrix.
         class_weights:    Per-class weights applied to the e-prop error
                           signal (length output_size). Default: all ones.
+        readout_steps:    Loss / prediction on the last K steps (None = all).
+        filter_traces:    Low-pass filter eligibility traces with
+                          tau_readout (exact e-prop). Default True.
+        rate_reg:         Firing-rate regularisation coefficient.
+        target_rate:      Target spikes per step for the regulariser.
+        input_scale:      Init gain of the input weights.
+        recurrent_scale:  Init gain of the recurrent weights.
 
     Note on time constants: tau_* are per *model step*. Their real-time
     meaning depends on how long one step lasts in your data
@@ -83,6 +90,12 @@ class EpropSNN(nn.Module):
         feedback_type: str = "symmetric",
         feedback_scale: float = 0.1,
         class_weights: Optional[Sequence[float]] = None,
+        readout_steps: Optional[int] = None,
+        filter_traces: bool = True,
+        rate_reg: float = 0.0,
+        target_rate: float = 0.01,
+        input_scale: float = 1.0,
+        recurrent_scale: float = 1.0,
     ) -> None:
         super().__init__()
 
@@ -100,6 +113,9 @@ class EpropSNN(nn.Module):
             surrogate=surrogate_name, feedback_type=feedback_type,
             feedback_scale=feedback_scale,
             class_weights=None if class_weights is None else [float(w) for w in class_weights],
+            readout_steps=readout_steps, filter_traces=filter_traces,
+            rate_reg=rate_reg, target_rate=target_rate,
+            input_scale=input_scale, recurrent_scale=recurrent_scale,
         )
 
         self.layer = RecurrentSNNLayer(
@@ -109,6 +125,9 @@ class EpropSNN(nn.Module):
             sparsity=sparsity, refractory_steps=refractory_steps,
             surrogate_fn=surrogate_fn, feedback_type=feedback_type,
             feedback_scale=feedback_scale, class_weights=class_weights,
+            readout_steps=readout_steps, filter_traces=filter_traces,
+            rate_reg=rate_reg, target_rate=target_rate,
+            input_scale=input_scale, recurrent_scale=recurrent_scale,
         )
 
     # ------------------------------------------------------------------
@@ -144,7 +163,7 @@ class EpropSNN(nn.Module):
     @classmethod
     def load(cls, path, map_location=None) -> "EpropSNN":
         """Load a model saved with save(). Hyperparameters come from the file."""
-        ckpt = torch.load(path, map_location=map_location)
+        ckpt = torch.load(path, map_location=map_location, weights_only=True)
         if ckpt.get("format_version") != _CHECKPOINT_FORMAT:
             raise ValueError(
                 f"Unsupported checkpoint format {ckpt.get('format_version')!r} "
@@ -157,6 +176,16 @@ class EpropSNN(nn.Module):
     # ------------------------------------------------------------------
     # Convenience
     # ------------------------------------------------------------------
+
+    @property
+    def last_rate(self):
+        """Per-neuron spikes/step of the last forward pass."""
+        return self.layer.last_rate
+
+    @property
+    def last_loss(self):
+        """Loss (task + regulariser) of the last e-prop training pass."""
+        return self.layer.last_loss
 
     @property
     def input_size(self) -> int:

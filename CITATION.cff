@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it, and the original e-prop paper."
+title: "snn-eprop: Spiking neural networks trained with eligibility propagation in PyTorch"
+version: 0.2.0
+date-released: 2026-11-03
+license: MIT
+repository-code: "https://github.com/Schebbair/Eligibility-Propagation"
+authors:
+  - family-names: "Jure Vaquero"
+    given-names: "Mateo"
+references:
+  - type: article
+    title: "A solution to the learning dilemma for recurrent networks of spiking neurons"
+    authors:
+      - family-names: Bellec
+        given-names: Guillaume
+      - family-names: Scherr
+        given-names: Franz
+      - family-names: Subramoney
+        given-names: Anand
+      - family-names: Hajek
+        given-names: Elias
+      - family-names: Salaj
+        given-names: Darjan
+      - family-names: Legenstein
+        given-names: Robert
+      - family-names: Maass
+        given-names: Wolfgang
+    journal: "Nature Communications"
+    volume: 11
+    start: 3625
+    year: 2020
+    doi: "10.1038/s41467-020-17236-y"

@@ -71,7 +71,7 @@ class LIFCell(nn.Module):
 
     Implements:
         v(t) = tau_mem * v(t-1) + (1 - tau_mem) * I(t)     [pre-reset]
-        z(t) = Heaviside(v(t) - theta)
+        z(t) = Heaviside(v(t) - theta)   (0 while refractory)
         v(t) = v(t) - z(t) * theta                          [soft reset]
 
     The (1 - tau_mem) factor on the current ensures that at steady state with
@@ -119,9 +119,10 @@ class LIFCell(nn.Module):
         # Membrane integration with correct normalisation
         voltage = self.tau_mem * state.voltage + (1.0 - self.tau_mem) * current
 
-        # Refractory masking: neurons in refractory cannot spike or integrate
+        # Refractoriness (Bellec et al. 2020): the spike output z is clamped
+        # to 0 during the refractory period and the pseudo-derivative is 0;
+        # the membrane keeps integrating.
         available = state.refractory <= 0
-        voltage = torch.where(available, voltage, torch.zeros_like(voltage))
         v_pre = voltage  # capture before reset (alias — voltage is rebound below)
 
         # Surrogate gradient (evaluated at pre-reset voltage)
@@ -217,13 +218,17 @@ class ALIFCell(nn.Module):
         # Membrane integration
         voltage = self.tau_mem * state.voltage + (1.0 - self.tau_mem) * current
 
-        # Refractory masking
+        # Refractoriness: clamp z and psi, keep integrating v (Bellec et al. 2020)
         available = state.refractory <= 0
-        voltage = torch.where(available, voltage, torch.zeros_like(voltage))
         v_pre = voltage
 
-        # Surrogate gradient (uses adaptive threshold)
-        psi = self.surrogate_fn(voltage, thr) * available.float()
+        # Pseudo-derivative, Bellec et al. (2020), Methods:
+        #   psi = gamma / v_th * max(0, 1 - |v - A| / v_th)
+        # i.e. centred on the adaptive threshold A but *normalised by the
+        # baseline* v_th. Evaluating surrogate_fn(v - (A - v_th), v_th) gives
+        # exactly that for every surrogate (all depend on v - threshold).
+        base_thr = torch.full_like(voltage, self.threshold)
+        psi = self.surrogate_fn(voltage - (thr - base_thr), base_thr) * available.float()
 
         # Spike
         spikes = ((voltage > thr) & available).float()

@@ -216,35 +216,43 @@ def test_eprop_snn_state_reset(small_model, batch):
     assert torch.allclose(l1, l2), "Identical input → identical output (deterministic eval)"
 
 
-def test_stateful_inference_equals_one_long_pass(small_model):
+@pytest.fixture
+def active_model():
+    """A model whose default init actually spikes on dense random input."""
+    torch.manual_seed(0)
+    return EpropSNN(16, 8, 3, lif_ratio=0.5, threshold=0.3, input_scale=2.0, sparsity=0.0)
+
+
+def test_stateful_inference_equals_one_long_pass(active_model):
     """Splitting a sequence in two and carrying the state must reproduce a single long pass."""
-    small_model.eval()
+    active_model.eval()
     torch.manual_seed(0)
     x = torch.bernoulli(torch.full((2, 12, 16), 0.3))
     with torch.no_grad():
-        full, _ = small_model(x)
-        _, _, state = small_model(x[:, :6], return_state=True)
-        split, _ = small_model(x[:, 6:], initial_state=state)
-    assert torch.allclose(full, split, atol=1e-6)
+        _, tr_full = active_model(x, return_traces=True)
+        _, _, state = active_model(x[:, :6], return_state=True)
+        _, tr_split = active_model(x[:, 6:], initial_state=state, return_traces=True)
+    assert tr_full["spikes"].sum() > 0, "test is vacuous if the network is silent"
+    assert torch.allclose(tr_full["readout"][:, 6:], tr_split["readout"], atol=1e-6)
 
 
-def test_fresh_state_differs_from_carried_state(small_model):
+def test_fresh_state_differs_from_carried_state(active_model):
     """Sanity check that carrying state actually changes the result."""
-    small_model.eval()
+    active_model.eval()
     torch.manual_seed(1)
     x = torch.bernoulli(torch.full((2, 12, 16), 0.5))
     with torch.no_grad():
-        _, _, state = small_model(x[:, :6], return_state=True)
-        carried, _ = small_model(x[:, 6:], initial_state=state)
-        fresh, _ = small_model(x[:, 6:])
+        _, _, state = active_model(x[:, :6], return_state=True)
+        carried, _ = active_model(x[:, 6:], initial_state=state)
+        fresh, _ = active_model(x[:, 6:])
     assert not torch.allclose(carried, fresh)
 
 
 def test_class_weights_reach_the_gradient():
     """Doubling every class weight must exactly double every e-prop gradient."""
     torch.manual_seed(0)
-    a = RecurrentSNNLayer(8, 6, 2, lif_ratio=0.5)
-    b = RecurrentSNNLayer(8, 6, 2, lif_ratio=0.5)
+    a = RecurrentSNNLayer(8, 6, 2, lif_ratio=0.5, threshold=0.3, input_scale=2.0)
+    b = RecurrentSNNLayer(8, 6, 2, lif_ratio=0.5, threshold=0.3, input_scale=2.0)
     b.load_state_dict(a.state_dict())
     with torch.no_grad():
         b.class_weights.fill_(2.0)
@@ -252,6 +260,7 @@ def test_class_weights_reach_the_gradient():
     y = torch.tensor([0, 1, 1])
     a.train(); b.train()
     a(x, labels=y); b(x, labels=y)
+    assert a.input_weights.weight.grad.abs().sum() > 0, "vacuous: zero gradient"
     for name in ("input_weights", "recurrent_weights", "readout_weights"):
         ga = getattr(a, name).weight.grad
         gb = getattr(b, name).weight.grad
@@ -337,3 +346,128 @@ def test_early_stopping_resets_on_improvement():
     stopper(0.6)   # improvement → counter = 0, best = 0.6
     assert stopper.counter == 0
     assert stopper(0.5) is False   # counter = 1, not stopped yet
+
+
+# ── E-prop vs BPTT ───────────────────────────────────────────────────────────
+# Bellec et al. (2020): without recurrent connections, the e-prop learning
+# signal is the exact dE/dz, so e-prop must equal BPTT (with the same
+# pseudo-derivative and a detached reset) up to floating-point error.
+
+from snn_eprop.bptt import bptt_backward, compare_gradients, gradient_alignment
+
+
+def _exactness_layer(**kw):
+    defaults = dict(sparsity=0.0, threshold=0.3, input_scale=2.0, adapt_scale=0.5)
+    defaults.update(kw)
+    layer = RecurrentSNNLayer(10, 12, 3, **defaults)
+    with torch.no_grad():
+        layer.recurrent_weights.weight.zero_()   # mask active, weights zero
+    return layer
+
+
+@pytest.mark.parametrize("lif_ratio", [1.0, 0.5, 0.0])
+@pytest.mark.parametrize("rate_reg", [0.0, 0.5])
+@pytest.mark.parametrize("readout_steps", [None, 4])
+@pytest.mark.parametrize("refractory_steps", [0, 2])
+def test_eprop_equals_bptt_without_recurrence(lif_ratio, rate_reg, readout_steps, refractory_steps):
+    torch.manual_seed(0)
+    layer = _exactness_layer(lif_ratio=lif_ratio, rate_reg=rate_reg,
+                             readout_steps=readout_steps, refractory_steps=refractory_steps,
+                             class_weights=[1.0, 2.0, 0.5])
+    x = torch.bernoulli(torch.full((5, 15, 10), 0.4))
+    y = torch.randint(0, 3, (5,))
+    g = compare_gradients(layer, x, y)
+    for k in ("input", "recurrent", "readout"):
+        assert g["bptt"][k].abs().max() > 1e-4, f"vacuous: BPTT {k} gradient is zero"
+        assert torch.allclose(g["eprop"][k], g["bptt"][k], atol=1e-6, rtol=1e-4), k
+
+
+def test_unfiltered_traces_are_biased():
+    """filter_traces=False is an approximation; it must differ from BPTT."""
+    torch.manual_seed(0)
+    layer = _exactness_layer(lif_ratio=0.5, filter_traces=False)
+    x = torch.bernoulli(torch.full((5, 15, 10), 0.4))
+    y = torch.randint(0, 3, (5,))
+    g = compare_gradients(layer, x, y)
+    assert not torch.allclose(g["eprop"]["input"], g["bptt"]["input"], atol=1e-4)
+
+
+def test_eprop_loss_matches_bptt_loss():
+    torch.manual_seed(0)
+    layer = _exactness_layer(lif_ratio=0.5, rate_reg=0.3, readout_steps=5)
+    x = torch.bernoulli(torch.full((4, 12, 10), 0.4))
+    y = torch.randint(0, 3, (4,))
+    layer.train()
+    logits_e, _ = layer(x, labels=y)
+    layer.zero_grad(set_to_none=True)
+    logits_b, loss_b = bptt_backward(layer, x, y)
+    assert layer.last_loss == pytest.approx(loss_b, rel=1e-5)
+    assert torch.allclose(logits_e, logits_b, atol=1e-6)
+
+
+def test_gradient_alignment_with_recurrence_is_high_but_not_exact():
+    torch.manual_seed(0)
+    layer = RecurrentSNNLayer(10, 32, 3, lif_ratio=0.5, sparsity=0.0,
+                              threshold=0.3, input_scale=2.0, recurrent_scale=1.0)
+    x = torch.bernoulli(torch.full((8, 20, 10), 0.4))
+    y = torch.randint(0, 3, (8,))
+    cos = gradient_alignment(layer, x, y)
+    assert cos["readout"] == pytest.approx(1.0, abs=1e-5)
+    assert 0.5 < cos["input"] < 1.0 - 1e-6
+    assert 0.5 < cos["recurrent"] < 1.0 - 1e-6
+
+
+def test_compare_gradients_has_no_side_effects():
+    torch.manual_seed(0)
+    layer = _exactness_layer()
+    layer.eval()
+    x = torch.bernoulli(torch.full((2, 5, 10), 0.4))
+    y = torch.randint(0, 3, (2,))
+    compare_gradients(layer, x, y)
+    assert not layer.training
+    assert all(p.grad is None for p in layer.parameters())
+
+
+def test_eprop_accumulates_grads_like_autograd():
+    torch.manual_seed(0)
+    layer = _exactness_layer()
+    layer.train()
+    x = torch.bernoulli(torch.full((2, 5, 10), 0.4))
+    y = torch.randint(0, 3, (2,))
+    layer(x, labels=y)
+    g1 = layer.input_weights.weight.grad.clone()
+    layer(x, labels=y)
+    assert torch.allclose(layer.input_weights.weight.grad, 2 * g1)
+
+
+def test_eprop_learns_a_toy_task():
+    """End-to-end: e-prop must solve a trivially separable temporal task."""
+    torch.manual_seed(0)
+    T, I = 20, 20
+    def make(n):
+        y = torch.randint(0, 2, (n,))
+        p = torch.full((n, T, I), 0.02)
+        p[y == 0, :, : I // 2] = 0.3
+        p[y == 1, :, I // 2 :] = 0.3
+        return torch.bernoulli(p), y
+    model = EpropSNN(I, 32, 2, threshold=0.3, input_scale=2.0, readout_steps=5)
+    opt = torch.optim.Adam(model.parameters(), lr=5e-3)
+    for _ in range(60):
+        x, y = make(32)
+        model.train()
+        model(x, labels=y)
+        eprop_step(model, opt)
+    x, y = make(256)
+    model.eval()
+    with torch.no_grad():
+        acc = (model(x)[0].argmax(1) == y).float().mean()
+    assert acc > 0.95
+
+
+def test_invalid_arguments_raise():
+    with pytest.raises(ValueError):
+        RecurrentSNNLayer(4, 4, 2, lif_ratio=1.5)
+    with pytest.raises(ValueError):
+        RecurrentSNNLayer(4, 4, 2, feedback_type="bogus")
+    with pytest.raises(ValueError):
+        RecurrentSNNLayer(4, 4, 2, readout_steps=0)

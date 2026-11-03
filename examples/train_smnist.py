@@ -1,125 +1,75 @@
-"""Minimal Sequential-MNIST example using snn_eprop.
+"""Minimal row-wise Sequential-MNIST example using snn_eprop.
 
-Demonstrates how to use the library for a classification task:
-  - Rate-coded input via PoissonEncoder
-  - Single recurrent LIF/ALIF layer trained with e-prop
-  - ConfusionAccumulator for correct epoch-level F1
+  - Rows of the image are presented one after another (one row per step, T = 28)
+    as Poisson spikes on 28 input channels.
+  - One recurrent layer of LIF + ALIF neurons trained online with e-prop.
+  - Loss and prediction on the last 2 time steps.
 
-This script has no task-specific logic inside the library itself —
-all dataset handling, encoding, and the training loop live here.
-Run from the repo root: python examples/train_smnist.py
-
-Expected results (indicative, varies with random seed):
-  ~85-92% test accuracy after 20 epochs with the default settings.
+Run from the repo root:  python examples/train_smnist.py
+For the full e-prop vs BPTT comparison, see benchmarks/smnist.py.
 """
 
-import sys
 import os
+import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import torch
-import torch.nn as nn
-import torch.optim as optim
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
 import snn_eprop
 from snn_eprop import EpropSNN, PoissonEncoder
-from snn_eprop.training import ConfusionAccumulator, EarlyStopping, eprop_step
+from snn_eprop.training import ConfusionAccumulator, eprop_step
 
-
-# ── Hyperparameters ────────────────────────────────────────────────────────
-SEQ_LEN    = 28           # Unroll MNIST row-by-row: 28 rows of 28 pixels
-INPUT_SIZE = 28           # One row per timestep
-HIDDEN     = 256
-CLASSES    = 10
-EPOCHS     = 20
-BATCH      = 128
-LR         = 1e-3
-GAIN       = 1.0          # With threshold=1.0, gain=1.0 gives spike prob = pixel
-
+ROW_REPEAT = 1      # model steps per image row -> T = 28
+EPOCHS = 5
+BATCH = 64
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+train_ds = datasets.MNIST("data", train=True, download=True, transform=transforms.ToTensor())
+test_ds = datasets.MNIST("data", train=False, download=True, transform=transforms.ToTensor())
+train_loader = DataLoader(train_ds, batch_size=BATCH, shuffle=True)
+test_loader = DataLoader(test_ds, batch_size=1000)
 
-# ── Dataset ───────────────────────────────────────────────────────────────
-transform = transforms.ToTensor()
-
-train_ds = datasets.MNIST("data", train=True,  download=True, transform=transform)
-test_ds  = datasets.MNIST("data", train=False, download=True, transform=transform)
-
-train_loader = DataLoader(train_ds, batch_size=BATCH, shuffle=True,  num_workers=2)
-test_loader  = DataLoader(test_ds,  batch_size=BATCH, shuffle=False, num_workers=2)
+encoder = PoissonEncoder()          # spike probability = pixel intensity
 
 
-# ── Model + encoder ───────────────────────────────────────────────────────
-encoder = PoissonEncoder(gain=GAIN)
+def encode(imgs):
+    # [B, 1, 28, 28] -> [B, 28 * ROW_REPEAT, 28]: each row held for ROW_REPEAT steps
+    return encoder(imgs.squeeze(1).repeat_interleave(ROW_REPEAT, dim=1))
+
 
 model = EpropSNN(
-    input_size=INPUT_SIZE,
-    hidden_size=HIDDEN,
-    output_size=CLASSES,
-    lif_ratio=0.7,
-    tau_mem=0.9,
-    tau_adapt=0.95,
-    tau_readout=0.9,
-    threshold=1.0,
-    adapt_scale=0.2,
-    sparsity=0.8,
+    input_size=28, hidden_size=128, output_size=10,
+    lif_ratio=0.5, tau_mem=0.8, tau_adapt=0.995, tau_readout=0.8,
+    threshold=0.4, adapt_scale=0.5, sparsity=0.0,
+    readout_steps=2, rate_reg=0.1, target_rate=0.05, input_scale=2.0,
 ).to(DEVICE)
+optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
+scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=0.8)
 
-optimizer = optim.Adam(model.parameters(), lr=LR, weight_decay=1e-5)
-stopper   = EarlyStopping(patience=5, mode="max")
+print(f"snn_eprop {snn_eprop.__version__} | device={DEVICE} | "
+      f"{sum(p.numel() for p in model.parameters()):,} parameters")
 
-print(f"snn_eprop {snn_eprop.__version__} | device={DEVICE}")
-print(f"Model: {sum(p.numel() for p in model.parameters()):,} parameters")
-
-
-# ── Training loop ─────────────────────────────────────────────────────────
 for epoch in range(1, EPOCHS + 1):
-
-    # ── Train ─────────────────────────────────────────────────────────────
     model.train()
-    train_cm = ConfusionAccumulator(num_classes=CLASSES)
-
     for imgs, labels in train_loader:
         imgs, labels = imgs.to(DEVICE), labels.to(DEVICE)
+        model(encode(imgs), labels=labels)     # e-prop: gradients computed online
+        eprop_step(model, optimizer, max_grad_norm=0.0)
+    scheduler.step()
 
-        # imgs: [B, 1, 28, 28] → sequence [B, 28, 28] (one row per step)
-        x = imgs.squeeze(1)                   # [B, 28, 28]
-        x_spikes = encoder(x)                 # Poisson draw: [B, 28, 28]
-
-        logits, _ = model(x_spikes, labels=labels)
-
-        # loss is computed only for logging — e-prop already set .grad
-        loss = nn.functional.cross_entropy(logits, labels)
-
-        eprop_step(model, optimizer, max_grad_norm=1.0)
-        train_cm.update(logits.detach(), labels)
-
-    # ── Evaluate ──────────────────────────────────────────────────────────
     model.eval()
-    test_cm = ConfusionAccumulator(num_classes=CLASSES)
-
+    cm = ConfusionAccumulator(num_classes=10)
     with torch.no_grad():
         for imgs, labels in test_loader:
             imgs, labels = imgs.to(DEVICE), labels.to(DEVICE)
-            x_spikes = encoder(imgs.squeeze(1))
-            logits, _ = model(x_spikes)
-            test_cm.update(logits, labels)
+            logits, _ = model(encode(imgs))
+            cm.update(logits, labels)
+    m = cm.compute()
+    print(f"epoch {epoch} | test acc {m['accuracy']:.4f} | macro-F1 {m['f1_macro']:.4f} | "
+          f"rate {model.last_rate.mean():.3f} spikes/step")
 
-    tr = train_cm.compute()
-    te = test_cm.compute()
-
-    print(
-        f"Epoch {epoch:02d} | "
-        f"Train Acc {tr['accuracy']:.3f} F1 {tr['f1_macro']:.3f} | "
-        f"Test  Acc {te['accuracy']:.3f} F1 {te['f1_macro']:.3f}"
-    )
-
-    if stopper(te["accuracy"]):
-        print(f"Early stop at epoch {epoch} (no improvement for {stopper.patience} epochs).")
-        break
-
-torch.save(model.state_dict(), "smnist_eprop.pt")
-print("Saved smnist_eprop.pt")
+model.save("smnist_eprop.pt")   # weights + hyperparameters; EpropSNN.load() restores both
+print("saved smnist_eprop.pt")

@@ -8,17 +8,17 @@ Quick start::
     import torch
     from snn_eprop import EpropSNN, PoissonEncoder
 
-    encoder = PoissonEncoder(gain=0.1)
+    from snn_eprop.training import eprop_step
+
+    encoder = PoissonEncoder()
     model   = EpropSNN(input_size=28, hidden_size=128, output_size=10)
     optim   = torch.optim.Adam(model.parameters(), lr=1e-3)
 
     # One training step
     model.train()
     x_spikes = encoder(x_batch)              # [B, T, 28]
-    logits, _ = model(x_spikes, labels=y)    # e-prop writes .grad internally
-    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    optim.step()
-    optim.zero_grad()
+    logits, _ = model(x_spikes, labels=y)    # e-prop accumulates .grad online
+    eprop_step(model, optim)                 # clip + step + zero_grad
 
 Public API
 ----------
@@ -30,6 +30,8 @@ LIFState          — State dataclass (voltage, adaptation, refractory, spikes).
 piecewise_linear  — Default surrogate gradient (Bellec 2020 form).
 fast_sigmoid      — Sigmoid-derivative surrogate (Zenke & Ganguli 2021).
 super_spike       — SuperSpike surrogate.
+bptt_backward     — Exact BPTT gradients for the same model (baseline).
+gradient_alignment— Cosine similarity of e-prop vs BPTT gradients.
 
 Reference
 ---------
@@ -43,9 +45,10 @@ from .layers import RecurrentSNNLayer
 from .cells import LIFState, LIFCell, ALIFCell, StepOutput
 from .encoding import PoissonEncoder, LatencyEncoder
 from .surrogate import piecewise_linear, fast_sigmoid, super_spike, SURROGATES
+from .bptt import bptt_backward, bptt_loss, compare_gradients, gradient_alignment
 
-__version__ = "0.1.0"
-__author__  = "snn_eprop contributors"
+__version__ = "0.2.0"
+__author__  = "Mateo Jure Vaquero"
 __license__ = "MIT"
 
 __all__ = [
@@ -65,4 +68,9 @@ __all__ = [
     "fast_sigmoid",
     "super_spike",
     "SURROGATES",
+    # BPTT reference (baselines / verification)
+    "bptt_backward",
+    "bptt_loss",
+    "compare_gradients",
+    "gradient_alignment",
 ]
