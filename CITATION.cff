@@ -6,7 +6,7 @@ date-released: 2026-11-03
 license: MIT
 repository-code: "https://github.com/Schebbair/Eligibility-Propagation"
 authors:
-  - family-names: "Jure Vaquero"
+  - family-names: "Jure"
     given-names: "Mateo"
 references:
   - type: article
