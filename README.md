@@ -149,8 +149,6 @@ once on the 10 000 test images. Three seeds each.
 Full results, figures and per-epoch logs: [`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 Reproduce on a 12-core CPU in about 2 h with `bash benchmarks/run_all.sh`.
 
-![accuracy](benchmarks/figures/accuracy.png)
-![alignment](benchmarks/figures/alignment.png)
 
 ### Relation to the original literature
 
